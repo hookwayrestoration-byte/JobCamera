@@ -4,6 +4,10 @@ import android.app.AlertDialog
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.ContentValues
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.text.Editable
@@ -53,6 +57,7 @@ class MainActivity : Activity() {
     private var activeJob: Job? = null
     private var pendingOutput: File? = null
     private var pendingType = "image"
+    private var pendingJob: Job? = null
     private var photoLabel = "Before"
 
     private val settings by lazy {
@@ -76,6 +81,7 @@ class MainActivity : Activity() {
         }
         buildUi()
         requestCalendarPermission()
+        requestLegacyStoragePermission()
         refreshJobs()
         enqueueSync()
     }
@@ -355,6 +361,21 @@ class MainActivity : Activity() {
         uploadButton.isEnabled = enabled
     }
 
+    private fun requestLegacyStoragePermission() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                206
+            )
+        }
+    }
+
     private fun requestCalendarPermission() {
         if (
             ContextCompat.checkSelfPermission(
@@ -381,11 +402,12 @@ class MainActivity : Activity() {
             grantResults
         )
 
-        if (
-            requestCode == permissionRequest &&
-            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
-        ) {
+        if (requestCode == permissionRequest &&
+            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             refreshJobs()
+        } else if (requestCode == 206 &&
+            grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            status.text = "Storage permission granted. Media will also be saved in your Documents job folders."
         }
     }
 
@@ -651,6 +673,63 @@ modeOk && (query.isBlank() || (if (isDate) dateForms.contains(dotted) else textM
         }
     }
 
+    /**
+     * Makes a second copy in shared storage so the job's media is visible in
+     * Android Files. The private original remains the source for the existing
+     * retryable Google Drive queue.
+     */
+    private fun saveDeviceVisibleCopy(source: File, job: Job): String {
+        val companyFolder = safe(businessName().ifBlank { "Hookway Restoration" })
+        val jobFolder = safe(job.folderName())
+        val relativePath = "${Environment.DIRECTORY_DOCUMENTS}/$companyFolder/$jobFolder/"
+        val mime = android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(source.extension.lowercase(Locale.UK))
+            ?: if (pendingType == "video") "video/mp4" else "image/jpeg"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, source.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Files.getContentUri("external")
+            val uri = contentResolver.insert(collection, values)
+                ?: throw IllegalStateException("Android could not create the job folder")
+            try {
+                contentResolver.openOutputStream(uri, "w").use { output ->
+                    requireNotNull(output) { "Could not open the device folder" }
+                    source.inputStream().use { input -> input.copyTo(output) }
+                }
+                val ready = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                contentResolver.update(uri, ready, null, null)
+                return "Documents/$companyFolder/$jobFolder"
+            } catch (e: Exception) {
+                contentResolver.delete(uri, null, null)
+                throw e
+            }
+        }
+
+        if (ContextCompat.checkSelfPermission(
+                this, Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            throw SecurityException("Allow storage permission to save a visible job copy")
+        }
+        val directory = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+            "$companyFolder/$jobFolder"
+        )
+        if (!directory.exists() && !directory.mkdirs()) {
+            throw IllegalStateException("Could not create Documents job folder")
+        }
+        val destination = File(directory, source.name)
+        source.copyTo(destination, overwrite = true)
+        return destination.parentFile?.absolutePath ?: directory.absolutePath
+    }
+
     private fun capture(type: String) {
         val job = activeJob ?: return
 
@@ -671,6 +750,7 @@ modeOk && (query.isBlank() || (if (isDate) dateForms.contains(dotted) else textM
 
         pendingOutput = file
         pendingType = type
+        pendingJob = job
 
         val intent =
             if (type == "image") {
@@ -746,9 +826,14 @@ modeOk && (query.isBlank() || (if (isDate) dateForms.contains(dotted) else textM
                 .putString(key, old + file.absolutePath + "\n")
                 .apply()
 
+            val visibleFolder = try {
+                saveDeviceVisibleCopy(file, pendingJob ?: activeJob
+                    ?: throw IllegalStateException("The captured job is no longer selected"))
+            } catch (e: Exception) {
+                "Public folder copy failed: ${e.message ?: "unknown error"}"
+            }
             status.text =
-                "Saved offline: ${file.name}\n" +
-                "Queued on tablet. ${file.length() / 1024} KB."
+                "Saved: ${file.name}\nDevice folder: $visibleFolder\nDrive upload queued."
 
             enqueueSync()
         } else {
@@ -758,6 +843,7 @@ modeOk && (query.isBlank() || (if (isDate) dateForms.contains(dotted) else textM
         }
 
         pendingOutput = null
+        pendingJob = null
     }
 
     private fun enqueueSync() {
@@ -777,9 +863,7 @@ modeOk && (query.isBlank() || (if (isDate) dateForms.contains(dotted) else textM
 
         WorkManager.getInstance(this).enqueueUniqueWork(
             "hookway-drive-upload",
- business-setup-test
             ExistingWorkPolicy.APPEND_OR_REPLACE,
-   
             request
         )
     }
@@ -862,9 +946,13 @@ modeOk && (query.isBlank() || (if (isDate) dateForms.contains(dotted) else textM
                 )
                 .apply()
 
+            val visibleFolder = try {
+                saveDeviceVisibleCopy(file!!, job)
+            } catch (e: Exception) {
+                "Public folder copy failed: ${e.message ?: "unknown error"}"
+            }
             status.text =
-                "Imported: ${file!!.name}\n" +
-                "Saved offline and queued for upload."
+                "Imported: ${file!!.name}\nDevice folder: $visibleFolder\nDrive upload queued."
 
             enqueueSync()
         } catch (e: Exception) {
